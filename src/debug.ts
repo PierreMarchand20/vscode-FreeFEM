@@ -89,6 +89,10 @@ export function activateDebugger(context: vscode.ExtensionContext): void {
                 return config;
             },
             resolveDebugConfigurationWithSubstitutedVariables(_folder, config) {
+                if (process.platform === 'win32') {   // the interpreter side is compiled out on Windows
+                    vscode.window.showErrorMessage('FreeFEM: the debugger is not available on Windows.');
+                    return undefined;
+                }
                 if (!config.program) {
                     vscode.window.showErrorMessage('FreeFEM: open a .edp file to debug.');
                     return undefined;

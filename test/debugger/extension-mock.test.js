@@ -83,7 +83,22 @@ Module._load = function (req, ...a) {
   desc.impl.handleMessage({ seq: 1, type: "request", command: "initialize", arguments: { supportsRunInTerminalRequest: true } });
   assert.ok(got.some((m) => m.type === "response" && m.success && m.body.supportsConfigurationDoneRequest), "initialize answered");
   assert.ok(got.some((m) => m.type === "event" && m.event === "initialized"), "initialized event sent");
+  // a "/*" inside a string is not a comment: the breakpoint on line 2 stays there
+  const strEdp = path.join(tmp, "strings.edp");
+  fs.writeFileSync(strEdp, 'cout << "see /* here" << endl;\nreal a = 1;\nreal b = 2; // */\nreal c = 3;\n');
+  desc.impl.handleMessage({ seq: 2, type: "request", command: "setBreakpoints", arguments: { source: { path: strEdp }, breakpoints: [{ line: 2 }] } });
+  const sbr = got.find((m) => m.type === "response" && m.request_seq === 2);
+  assert.strictEqual(sbr.body.breakpoints[0].line, 2, JSON.stringify(sbr.body));
   desc.impl.dispose();
+
+  // ---- Windows: the debugger is refused with a clear message ----
+  const platform = Object.getOwnPropertyDescriptor(process, "platform");
+  Object.defineProperty(process, "platform", { value: "win32" });
+  const n1 = log.messages.length;
+  const win = prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp });
+  Object.defineProperty(process, "platform", platform);
+  assert.strictEqual(win, undefined);
+  assert.ok(/not available on Windows/.test(log.messages[n1]), "Windows is reported");
 
   // ---- stopping at a breakpoint brings the Debug Console input forward ----
   const trk = log.trackers["freefem"].createDebugAdapterTracker({});

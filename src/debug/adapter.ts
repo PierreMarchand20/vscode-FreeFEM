@@ -46,6 +46,16 @@ export const unesc = (s: string): string => {
     return out;
 };
 
+// The interpreter reports resolved paths (symlinks followed), so breakpoints
+// are kept under the same form.
+const realPath = (p: string): string => {
+    try {
+        return fs.realpathSync(p);
+    } catch (e) {
+        return p;
+    }
+};
+
 let socketCounter = 0;
 const THREAD_ID = 1;
 
@@ -56,7 +66,8 @@ export class FreeFemDebugAdapter {
     private _seq = 1;
     private _reverse = new Map<number, (m: Msg) => void>();   // request_seq -> resolve(response)
     private _pending: Pending[] = [];                         // replies awaited from the interpreter, FIFO
-    private _breaks = new Map<string, Set<number>>();         // path -> breakpoint lines
+    private _breaks = new Map<string, Set<number>>();         // real path -> breakpoint lines
+    private _clientPath = new Map<string, string>();          // real path -> path as VSCode sent it
     private _files = new Map<string, { mtime: number; code: boolean[] }>();
     private _buf = '';
     private _sock: net.Socket | null = null;
@@ -71,6 +82,7 @@ export class FreeFemDebugAdapter {
     private _stop: Stop = { reason: 'entry', path: '', lo: 0, hi: 0 };
     private _launch: { program: string; stopOnEntry: boolean } | null = null;
     private _pid: number | null = null;
+    private _termKill: [number, NodeJS.Signals] | null = null;
     private _timer: ReturnType<typeof setTimeout> | null = null;
 
     constructor(send: (m: Msg) => void, opts?: AdapterOptions) {
@@ -339,6 +351,15 @@ export class FreeFemDebugAdapter {
                         inBlock = false;
                         j = k + 2;
                     }
+                } else if (t[j] === '"') {
+                    // a string literal: "//" or "/*" inside it is not a comment
+                    const k = j;
+                    for (j++; j < t.length && t[j] !== '"'; j++) {
+                        if (t[j] === '\\') {
+                            j++;
+                        }
+                    }
+                    c += t.slice(k, ++j);
                 } else if (t.startsWith('//', j)) {
                     break;
                 } else if (t.startsWith('/*', j)) {
@@ -423,7 +444,8 @@ export class FreeFemDebugAdapter {
         if (ffglut && fs.existsSync(ffglut)) {
             args.push('-glut', ffglut);
         }
-        args.push(program, '-cd', ...(a.args || []));
+        // -cd moves to the script's folder, which would override an explicit cwd
+        args.push(program, ...(a.cwd ? [] : ['-cd']), ...(a.args || []));
         const r = await this._reverseRequest('runInTerminal', {
             kind: 'integrated',
             title: 'FreeFEM debug',
@@ -434,7 +456,16 @@ export class FreeFemDebugAdapter {
         if (!r.success) {
             throw new Error(r.message || 'could not start the interpreter in a terminal');
         }
+        // Until the interpreter says hello, only the terminal knows a pid: the
+        // program's (processId) or, from VSCode's integrated terminal, its
+        // shell's (shellProcessId), which SIGHUP ends together with its job.
+        const b = r.body || {};
+        this._termKill = b.processId ? [b.processId, 'SIGTERM'] : b.shellProcessId ? [b.shellProcessId, 'SIGHUP'] : null;
         this._ok(req);
+        if (this._done) {   // Stop was pressed while the terminal was starting
+            this._signal();
+            return;
+        }
         this._timer = setTimeout(() => {
             if (!this._connected) {
                 this._output('The interpreter did not connect to the debugger. It must be a FreeFEM built with the debugger support (see docs/debugger.md).', 'stderr');
@@ -450,9 +481,11 @@ export class FreeFemDebugAdapter {
             this._ok(req, { breakpoints: wanted.map((line) => ({ verified: false, line })) });
             return;
         }
-        const adj = wanted.map((l) => this._adjust(p, l));
-        this._breaks.set(p, new Set(adj));
-        this._sendBreaks(p);
+        const real = realPath(p);
+        const adj = wanted.map((l) => this._adjust(real, l));
+        this._breaks.set(real, new Set(adj));
+        this._clientPath.set(real, p);
+        this._sendBreaks(real);
         this._ok(req, { breakpoints: adj.map((line) => ({ verified: true, line })) });
     }
     _req_setExceptionBreakpoints(req: Msg): void {
@@ -478,7 +511,8 @@ export class FreeFemDebugAdapter {
             const name = unesc(r[2]);
             const p = unesc(r[3]);
             const line = this._displayLine(p, parseInt(r[4], 10), parseInt(r[5], 10), id === 0 ? this._stop.reason : 'step');
-            return { id, name, line, column: 1, source: p ? { name: path.basename(p), path: p } : undefined };
+            const shown = this._clientPath.get(p) ?? p;   // the editor tab already open, not a second one
+            return { id, name, line, column: 1, source: p ? { name: path.basename(shown), path: shown } : undefined };
         });
         this._ok(req, { stackFrames: frames, totalFrames: frames.length });
     }
@@ -523,6 +557,18 @@ export class FreeFemDebugAdapter {
                 this._quitProcess();
             }
             return;
+        }
+        // A bare variable name in a hover or Watch is answered from `vars`, which
+        // has values for scalars only: printing a mesh/fespace not built yet
+        // reads garbage (and can crash the interpreter), a built one dumps
+        // every value. Names `vars` doesn't list (function locals) are evaluated.
+        if (a.context !== 'repl' && /^[A-Za-z_]\w*$/.test(expr)) {
+            const v = (await this._ask('vars')).find((x) => x[0] === 'var' && unesc(x[1]) === expr);
+            if (v) {
+                const value = unesc(v[3]);
+                this._ok(req, { result: value !== '' ? value : '<' + unesc(v[2]) + '>', variablesReference: 0 });
+                return;
+            }
         }
         // Debug Console input is a statement, like at the pause> prompt; watch and
         // hover expressions are values, so print them.
@@ -582,20 +628,24 @@ export class FreeFemDebugAdapter {
             return;
         }
         this._write('quit');
-        const pid = this._pid;
-        // A long single statement (a big solve) doesn't read the socket: if the
-        // interpreter hasn't gone after a moment, signal it.
+        // A long single statement (a big solve) doesn't read the socket, and an
+        // interpreter not connected yet can't read it: if it hasn't gone after
+        // a moment, signal it.
         setTimeout(() => {
             if (this._done) {
                 return;   // exited by itself: never signal a possibly recycled pid
             }
-            if (pid) {
-                try {
-                    process.kill(pid, 'SIGTERM');
-                } catch (e) { /* gone */ }
-            }
+            this._signal();
             this._finish();
         }, 2000).unref();
+    }
+    private _signal(): void {
+        const [pid, sig] = this._pid ? [this._pid, 'SIGTERM' as NodeJS.Signals] : this._termKill ?? [0, 'SIGTERM' as NodeJS.Signals];
+        if (pid) {
+            try {
+                process.kill(pid, sig);
+            } catch (e) { /* gone */ }
+        }
     }
     _req_disconnect(req: Msg): void {
         this._end(req);

@@ -71,7 +71,7 @@
                 "command": "freefem.debugFile",
                 "category": "FreeFEM",
                 "icon": "$(debug-alt)",
-                "when": "resourceLangId == freefem"
+                "when": "resourceLangId == freefem && !isWindows"
             }
         ],
         "menus": {
@@ -86,7 +86,7 @@
                     "command": "freefem.debugFile",
                     "group": "navigation@1",
                     "title": "Debug current FreeFEM file",
-                    "when": "resourceLangId == freefem"
+                    "when": "resourceLangId == freefem && !isWindows"
                 }
             ]
         },

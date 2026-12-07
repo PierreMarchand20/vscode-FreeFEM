@@ -14,10 +14,10 @@ let passed = 0;
 const check = (name, cond, detail) => { if (!cond) { console.log("FAIL " + name + (detail ? "  -> " + JSON.stringify(detail) : "")); process.exitCode = 1; throw new Error(name); } passed++; console.log("PASS " + name); };
 
 class Client {
-  constructor() {
+  constructor(exe = EXE) {
     this.seq = 1; this.resp = new Map(); this.events = []; this.waiters = []; this.child = null; this.exit = null;
     this.out = path.join(os.tmpdir(), "ffadapter-test-" + process.pid + "-" + Math.random().toString(36).slice(2) + ".log");
-    this.adapter = new FreeFemDebugAdapter((m) => this.onMessage(m), { executable: EXE, ffglut: null });
+    this.adapter = new FreeFemDebugAdapter((m) => this.onMessage(m), { executable: exe, ffglut: null });
   }
   onMessage(m) {
     if (m.type === "response") { const r = this.resp.get(m.request_seq); if (r) { this.resp.delete(m.request_seq); r(m); } }
@@ -86,6 +86,10 @@ class Client {
   check("Debug Console statement runs against the live state", ev.success && ev.body.result === "20", ev);
   ev = await c.request("evaluate", { expression: "x+1", context: "watch" });
   check("watch expression is evaluated as a value", ev.success && ev.body.result === "3", ev);
+  ev = await c.request("evaluate", { expression: "x", context: "hover" });
+  check("hovering a scalar shows its value", ev.success && ev.body.result === "2", ev);
+  ev = await c.request("evaluate", { expression: "sq", context: "hover" });
+  check("hovering a non-scalar shows its kind, without evaluating it", ev.success && /^<func/.test(ev.body.result), ev);
   ev = await c.request("evaluate", { expression: "nosuchvar", context: "hover" });
   check("an error in an expression is reported, not fatal", !ev.success && /nosuchvar/.test(ev.message), ev);
   ev = await c.request("evaluate", { expression: "cout << y << endl;", context: "repl" });
@@ -141,6 +145,19 @@ class Client {
   check("'kill;' in the Debug Console ends the interpreter process", ev.success && c.exit !== null, c.exit);
   await c.event("terminated");
   await c.finish();
+
+  // ---- 4. an explicit cwd; Stop before the interpreter connects ----
+  const fake = path.join(os.tmpdir(), "ff-never-connects-" + process.pid);
+  fs.writeFileSync(fake, "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+  c = new Client(fake);
+  await c.request("initialize", { adapterID: "freefem", supportsRunInTerminalRequest: true });
+  const l4 = await c.request("launch", { program: PROG, cwd: os.tmpdir() });
+  check("an explicit cwd is used, and -cd is not passed", l4.success && c.rit.cwd === os.tmpdir() && !c.rit.args.includes("-cd"), c.rit);
+  await c.request("configurationDone", {});
+  await c.request("disconnect", {});
+  for (let i = 0; i < 50 && c.exit === null; i++) await sleep(100);
+  check("Stop ends an interpreter that never connected", c.exit !== null, c.exit);
+  await c.event("terminated"); await c.finish(); fs.unlinkSync(fake);
 
   console.log("\nadapter.test.js: " + passed + " checks passed");
 })().catch((e) => { console.error("\nFAILED:", e.message); process.exit(1); });

@@ -28,8 +28,9 @@ setting: `freefem.ffglut` (plot viewer, passed as `-glut`; empty = let
    top-level variables (scalars with their values), **Call Stack** shows the
    functions and the line each was called from, and the **Debug Console** takes
    FreeFEM statements to run against the live state: `plot(u);`,
-   `cout << u[].max << endl;`, `a = 7;`. Hovering a variable, or a Watch, evaluates
-   it too. The toolbar has Continue (F5), Step Over (F10), Step Into (F11), Step
+   `cout << u[].max << endl;`, `a = 7;`. Hovering a variable, or a Watch, shows
+   its value too (a mesh, fespace, array or matrix shows its kind; a Watch on an
+   expression such as `u[].max` evaluates it). The toolbar has Continue (F5), Step Over (F10), Step Into (F11), Step
    Out (⇧F11), **Pause** (stops a running program at its next statement) and Stop.
 
 A plain **Run** (`freefem.runFile`) ignores breakpoints; only a debug session
