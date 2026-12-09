@@ -4,9 +4,17 @@ All notable changes to the "vscode-freefem" extension will be documented in this
 
 Check [Keep a Changelog](http://keepachangelog.com/) for recommendations on how to structure this file.
 
-## [Unreleased]
+## [2.3.0] - 2026-12-09
 
-- Add a debugger for FreeFEM scripts (breakpoints, stepping, call stack, variables, Debug Console, Pause), with the `freefem.debugFile` command and the `freefem.executable` and `freefem.ffglut` settings. It needs a FreeFEM built with the debugger support, see `docs/debugger.md`.
+- Add a debugger for FreeFEM scripts (breakpoints, stepping, call stack, variables, Debug Console, Pause), with the `freefem.debugFile` command and the `freefem.executable` and `freefem.ffglut` settings. It needs a FreeFEM built with the debugger support, see `docs/debugger.md`; an interpreter without it is detected before the session starts and reported with its version. `freefem.runFile` works with any FreeFEM, as before.
+
+## [2.2.3] - 2025-02-05
+
+- Fix the run command on Windows (`\` instead of `/` in the path) #6.
+
+## [2.2.2] - 2024-11-28
+
+- Add syntax highlighting for FreeFEM code blocks in markdown source.
 
 ## [2.2.1] - 2024-11-13
 
