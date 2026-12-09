@@ -12,6 +12,7 @@
 // The interpreter runs in a real terminal (DAP `runInTerminal`) so cin, ffglut
 // and Ctrl-C keep working; it connects back over a Unix socket named in the
 // environment variable FF_DEBUG_SOCKET.
+import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
@@ -58,6 +59,91 @@ const realPath = (p: string): string => {
 
 let socketCounter = 0;
 const THREAD_ID = 1;
+const PROTOCOL = '1';   // the debug channel version this adapter speaks: `hello <version> <pid>`
+
+// The channel the interpreter connects to (FF_DEBUG_SOCKET): a Unix socket, or
+// a named pipe on Windows (for a FreeFEM built there with the debugger support).
+const channelPath = (): string => process.platform === 'win32'
+    ? `\\\\.\\pipe\\ffdbg-${process.pid}-${++socketCounter}`
+    : path.join(os.tmpdir(), `ffdbg-${process.pid}-${++socketCounter}.sock`);
+
+export interface ProbeResult { ok: boolean; version: string; why: string }
+
+// Does the interpreter `exe` have the debugger support? It is run on a one-line
+// script with FF_DEBUG_SOCKET set: with the support it connects and says hello
+// (and is told to quit); an older FreeFEM ignores the variable, runs the script
+// and exits. `version` is the "FreeFem++ v..." line it printed, if any.
+export function probeDebugger(exe: string, timeoutMs = 10000): Promise<ProbeResult> {
+    return new Promise((resolve) => {
+        const sockPath = channelPath();
+        const script = path.join(os.tmpdir(), `ffdbg-probe-${process.pid}-${socketCounter}.edp`);
+        let out = '';
+        let finished = false;
+        let child: cp.ChildProcess | null = null;
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const removeFiles = () => {
+            for (const f of process.platform === 'win32' ? [script] : [script, sockPath]) {
+                try {
+                    fs.unlinkSync(f);
+                } catch (e) { /* gone */ }
+            }
+        };
+        const done = (ok: boolean, why: string) => {
+            if (finished) {
+                return;
+            }
+            finished = true;
+            if (timer) {
+                clearTimeout(timer);
+            }
+            server.close();
+            if (!ok) {
+                child?.kill();   // with ok, it quits by itself
+            }
+            removeFiles();
+            const m = /FreeFem\+\+ v[^\r\n]*/.exec(out);
+            resolve({ ok, version: m ? m[0].trim() : '', why });
+        };
+        const server = net.createServer((sock) => {
+            let buf = '';
+            sock.setEncoding('utf8');
+            sock.on('error', () => { });
+            sock.on('data', (d) => {
+                buf += d;
+                const i = buf.indexOf('\n');
+                if (i < 0) {
+                    return;
+                }
+                const f = buf.slice(0, i).split('\t');
+                sock.end('quit\n');
+                if (f[0] !== 'hello') {
+                    done(false, 'it answered the debugger with something unexpected');
+                } else {
+                    done(f[1] === PROTOCOL, `it speaks the debug protocol version ${f[1]}, this extension version ${PROTOCOL}`);
+                }
+            });
+        });
+        server.once('error', (e) => done(false, 'the debug channel could not be opened: ' + e.message));
+        try {
+            fs.writeFileSync(script, 'int ffdbgprobe = 0;\n');
+        } catch (e) {
+            done(false, 'could not write a test script: ' + (e as Error).message);
+            return;
+        }
+        server.listen(sockPath, () => {
+            child = cp.spawn(exe, [script, '-nw', '-ns'], {
+                cwd: os.tmpdir(),
+                env: { ...process.env, FF_DEBUG_SOCKET: sockPath },
+                stdio: ['ignore', 'pipe', 'pipe'],
+            });
+            child.stdout?.on('data', (d) => { out += d; });
+            child.stderr?.on('data', (d) => { out += d; });
+            child.on('error', (e) => done(false, 'it could not be run: ' + e.message));
+            child.on('close', () => done(false, 'it ran without connecting to the debugger'));
+            timer = setTimeout(() => done(false, `it did not connect to the debugger within ${timeoutMs / 1000} s`), timeoutMs);
+        });
+    });
+}
 
 export class FreeFemDebugAdapter {
     private send: (m: Msg) => void;
@@ -80,6 +166,7 @@ export class FreeFemDebugAdapter {
     private _running = false;
     private _done = false;
     private _stop: Stop = { reason: 'entry', path: '', lo: 0, hi: 0 };
+    private _skipBreakAt: Stop | null = null;
     private _launch: { program: string; stopOnEntry: boolean } | null = null;
     private _pid: number | null = null;
     private _termKill: [number, NodeJS.Signals] | null = null;
@@ -145,7 +232,7 @@ export class FreeFemDebugAdapter {
     // ------------------------------------------------------ interpreter socket
     private _listen(): Promise<void> {
         return new Promise((resolve, reject) => {
-            this._sockPath = path.join(os.tmpdir(), `ffdbg-${process.pid}-${++socketCounter}.sock`);
+            this._sockPath = channelPath();
             try {
                 fs.unlinkSync(this._sockPath);
             } catch (e) { /* none */ }
@@ -218,6 +305,12 @@ export class FreeFemDebugAdapter {
     }
 
     private _onStopped(reason: string, p: string, lo: number, hi: number): void {
+        const skip = this._skipBreakAt;
+        this._skipBreakAt = null;
+        if (skip && reason === 'breakpoint' && p === skip.path && lo === skip.lo && hi === skip.hi) {
+            this._write('go');   // the statement the user already stopped at on entry: not twice
+            return;
+        }
         this._running = false;
         this._stop = { reason, path: p, lo, hi };
         if (reason === 'entry') {
@@ -268,6 +361,11 @@ export class FreeFemDebugAdapter {
         }
     }
     private _resume(cmd: string): void {
+        // After the entry stop, a "go" makes the interpreter test the breakpoints
+        // on that first statement: right when the session starts without
+        // stopOnEntry, but after a shown stopOnEntry stop it would stop the user
+        // a second time at the same statement.
+        this._skipBreakAt = cmd === 'go' && this._stop.reason === 'entry' && this._launch?.stopOnEntry ? this._stop : null;
         this._running = true;
         this._write(cmd);
     }

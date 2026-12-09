@@ -7,9 +7,15 @@ that runs FreeFEM statements against the live state, and Pause.
 ## Requirements
 
 A `FreeFem++` built with the debugger support: the `debugger` branch of
-[FreeFem-sources](https://github.com/FreeFem/FreeFem-sources/tree/debugger). A
-stock FreeFEM has no debug channel; launching it under the debugger ends, after
-30 seconds, with "The interpreter did not connect to the debugger".
+[FreeFem-sources](https://github.com/FreeFem/FreeFem-sources/tree/debugger). An
+older FreeFEM has no debug channel: before the first debug session with an
+interpreter, the extension runs it once on a one-line script to check, and
+refuses to start with "this interpreter has no debugger support" (and its
+version) if it does not connect. Run works with any FreeFEM.
+
+On Windows the adapter listens on a named pipe instead of a Unix socket; the
+debug channel of FreeFem-sources is compiled out there, so only a FreeFEM
+built on Windows with its own support passes the check.
 
 `FreeFem++` must be on `PATH`, or set the `freefem.executable` setting. Other
 setting: `freefem.ffglut` (plot viewer, passed as `-glut`; empty = let

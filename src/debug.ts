@@ -1,7 +1,7 @@
 import path from 'path';
 import fs from 'fs';
 import * as vscode from 'vscode';
-import { FreeFemDebugAdapter } from './debug/adapter';
+import { FreeFemDebugAdapter, probeDebugger } from './debug/adapter';
 
 export const DEBUG_TYPE = 'freefem';
 
@@ -47,6 +47,30 @@ function settings() {
     };
 }
 
+// Interpreters found with the debugger support, with their modification time:
+// probed again only when the file changes (a rebuild, an update).
+const supported = new Map<string, number>();
+
+async function hasDebugger(exe: string, out: vscode.OutputChannel): Promise<boolean> {
+    let mtime = 0;
+    try {
+        mtime = fs.statSync(exe).mtimeMs;
+    } catch (e) { /* reported by the probe */ }
+    if (supported.get(exe) === mtime) {
+        return true;
+    }
+    const r = await probeDebugger(exe);
+    out.appendLine(`debugger support of ${exe}: ${r.ok ? 'yes' : 'no, ' + r.why}${r.version ? ' (' + r.version + ')' : ''}`);
+    if (r.ok) {
+        supported.set(exe, mtime);
+        return true;
+    }
+    vscode.window.showErrorMessage(
+        `FreeFEM: this interpreter has no debugger support (${r.version || exe}: ${r.why}). ` +
+        'The debugger needs a FreeFEM built with it, see the extension README. Run still works with any FreeFEM.');
+    return false;
+}
+
 // Registers the FreeFEM debugger: the `freefem.debugFile` command, the debug
 // configuration provider (F5 without a launch.json), the debug adapter, and
 // the focus of the Debug Console when the program stops.
@@ -88,11 +112,7 @@ export function activateDebugger(context: vscode.ExtensionContext): void {
                 }
                 return config;
             },
-            resolveDebugConfigurationWithSubstitutedVariables(_folder, config) {
-                if (process.platform === 'win32') {   // the interpreter side is compiled out on Windows
-                    vscode.window.showErrorMessage('FreeFEM: the debugger is not available on Windows.');
-                    return undefined;
-                }
+            async resolveDebugConfigurationWithSubstitutedVariables(_folder, config) {
                 if (!config.program) {
                     vscode.window.showErrorMessage('FreeFEM: open a .edp file to debug.');
                     return undefined;
@@ -103,6 +123,12 @@ export function activateDebugger(context: vscode.ExtensionContext): void {
                     vscode.window.showErrorMessage(
                         `FreeFEM interpreter '${exe.exe}' not found: put FreeFem++ on PATH or set the freefem.executable setting. ` +
                         'It must be a FreeFEM built with the debugger support (see the extension README).');
+                    return undefined;
+                }
+                // Older FreeFEM versions (and FreeFEM on Windows, except builds
+                // with the support) have no debug channel: say so now rather than
+                // run the script without a debugger.
+                if (!(await hasDebugger(exe.exe, out))) {
                     return undefined;
                 }
                 config.executable = exe.exe;

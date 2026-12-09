@@ -1,7 +1,8 @@
 // Loads the compiled extension (out/extension.js) against a mock of the
 // `vscode` API and checks the debugger wiring: the freefem.debugFile command,
 // the debug configuration provider, the adapter factory and the tracker.
-// Needs no FreeFEM install (a fake FreeFem++ is put on PATH).
+// Needs no FreeFEM install (a fake FreeFem++ is put on PATH), but a system
+// that lets it open a Unix socket.
 // Usage: npm run compile && node test/debugger/extension-mock.test.js
 "use strict";
 const assert = require("assert"), fs = require("fs"), os = require("os"), path = require("path"), Module = require("module");
@@ -14,7 +15,13 @@ fs.writeFileSync(edp, "cout << 1;\n");
 const fakeBin = path.join(tmp, "bin");
 fs.mkdirSync(fakeBin);
 const fakeExe = path.join(fakeBin, process.platform === "win32" ? "FreeFem++.exe" : "FreeFem++");
-fs.writeFileSync(fakeExe, "#!/bin/sh\n", { mode: 0o755 });
+// a FreeFem++ with the debugger support, as the probe sees it: connects, says hello, quits when told
+fs.writeFileSync(fakeExe, "#!" + process.execPath + "\nconsole.log('-- FreeFem++ v9.99 (fake)');\n" +
+  "const s = require('net').connect(process.env.FF_DEBUG_SOCKET, () => s.write('hello\\t1\\t' + process.pid + '\\n'));\n" +
+  "s.on('data', () => process.exit(0));\n", { mode: 0o755 });
+// an older one: runs the script and exits
+const oldExe = path.join(tmp, "FreeFem++-old");
+fs.writeFileSync(oldExe, "#!/bin/sh\necho '-- FreeFem++ v4.10 (old)'\n", { mode: 0o755 });
 process.env.PATH = fakeBin + path.delimiter + process.env.PATH;
 
 let saved = false;
@@ -63,18 +70,27 @@ Module._load = function (req, ...a) {
   const prov = log.providers["freefem"];
   const empty = prov.resolveDebugConfiguration(undefined, {});
   assert.ok(empty.type === "freefem" && empty.request === "launch" && empty.program === "${file}", JSON.stringify(empty));
-  const full = prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp });
+  const full = await prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp });
   assert.strictEqual(full.executable, fakeExe, JSON.stringify(full));
-  assert.strictEqual(prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch" }), undefined, "no program -> refused");
+  assert.ok(log.out.some((l) => /debugger support of .*: yes \(FreeFem\+\+ v9\.99 \(fake\)\)/.test(l)), "probe logged: " + log.out.join("\n"));
+  assert.strictEqual(await prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch" }), undefined, "no program -> refused");
 
   // ---- an explicit but missing interpreter is reported, not run ----
   const n0 = log.messages.length;
-  const bad = prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp, executable: "/nonexistent/FreeFem++" });
+  const bad = await prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp, executable: "/nonexistent/FreeFem++" });
   assert.strictEqual(bad, undefined);
   assert.ok(log.messages.length === n0 + 1 && /not found/.test(log.messages[n0]), "missing interpreter is reported");
   cfg.executable = fakeExe;
-  assert.strictEqual(prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp }).executable, fakeExe, "freefem.executable setting is used");
+  assert.strictEqual((await prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp })).executable, fakeExe, "freefem.executable setting is used");
   cfg.executable = "";
+
+  // ---- an older FreeFEM (no debug channel) is refused at once, with its version ----
+  const n1 = log.messages.length;
+  const t0 = Date.now();
+  const old = await prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp, executable: oldExe });
+  assert.strictEqual(old, undefined);
+  assert.ok(/no debugger support/.test(log.messages[n1]) && /v4\.10/.test(log.messages[n1]), log.messages[n1]);
+  assert.ok(Date.now() - t0 < 5000, "refused without waiting for the timeout");
 
   // ---- the adapter built by the factory speaks DAP ----
   const desc = log.factories["freefem"].createDebugAdapterDescriptor({});
@@ -90,15 +106,6 @@ Module._load = function (req, ...a) {
   const sbr = got.find((m) => m.type === "response" && m.request_seq === 2);
   assert.strictEqual(sbr.body.breakpoints[0].line, 2, JSON.stringify(sbr.body));
   desc.impl.dispose();
-
-  // ---- Windows: the debugger is refused with a clear message ----
-  const platform = Object.getOwnPropertyDescriptor(process, "platform");
-  Object.defineProperty(process, "platform", { value: "win32" });
-  const n1 = log.messages.length;
-  const win = prov.resolveDebugConfigurationWithSubstitutedVariables(undefined, { type: "freefem", request: "launch", program: edp });
-  Object.defineProperty(process, "platform", platform);
-  assert.strictEqual(win, undefined);
-  assert.ok(/not available on Windows/.test(log.messages[n1]), "Windows is reported");
 
   // ---- stopping at a breakpoint brings the Debug Console input forward ----
   const trk = log.trackers["freefem"].createDebugAdapterTracker({});

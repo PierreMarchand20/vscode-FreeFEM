@@ -5,7 +5,7 @@
 "use strict";
 const assert = require("assert"), fs = require("fs"), os = require("os"), path = require("path");
 const { spawn } = require("child_process");
-const { FreeFemDebugAdapter } = require("../../out/debug/adapter");
+const { FreeFemDebugAdapter, probeDebugger } = require("../../out/debug/adapter");
 const EXE = process.env.FF_BIN || "FreeFem++";
 const PROG = path.join(__dirname, "adaptertest.edp");
 const LOOP = path.join(__dirname, "loop.edp");
@@ -158,6 +158,37 @@ class Client {
   for (let i = 0; i < 50 && c.exit === null; i++) await sleep(100);
   check("Stop ends an interpreter that never connected", c.exit !== null, c.exit);
   await c.event("terminated"); await c.finish(); fs.unlinkSync(fake);
+
+  // ---- 5. the probe: this interpreter has the support, a script that ignores it hasn't ----
+  const pr5 = await probeDebugger(EXE);
+  check("probe: the interpreter under test has the debugger support", pr5.ok && /FreeFem\+\+ v/.test(pr5.version), pr5);
+  const old = path.join(os.tmpdir(), "ff-old-" + process.pid);
+  fs.writeFileSync(old, "#!/bin/sh\necho '-- FreeFem++ v4.10 (old)'\n", { mode: 0o755 });
+  const pr5b = await probeDebugger(old);
+  fs.unlinkSync(old);
+  check("probe: an older FreeFEM is reported with its version", !pr5b.ok && pr5b.version === "FreeFem++ v4.10 (old)", pr5b);
+
+  // ---- 6. a breakpoint on the first statement (line 2), without stopOnEntry ----
+  c = new Client(); await c.start(PROG);
+  await c.request("setBreakpoints", { source: { path: PROG }, breakpoints: [{ line: 2 }] });
+  await c.request("configurationDone", {});
+  st = await c.event("stopped", 10000);   // an interpreter without the fix runs to the end: timeout
+  fr = await c.frames();
+  check("a breakpoint on the first statement stops there", st.body.reason === "breakpoint" && fr[0].line === 2, [st.body, fr]);
+  await c.request("setBreakpoints", { source: { path: PROG }, breakpoints: [] });
+  await c.request("continue", { threadId: 1 });
+  await c.event("terminated"); await c.finish();
+
+  // ---- 7. ...with stopOnEntry: one stop there, not two ----
+  c = new Client(); await c.start(PROG, { stopOnEntry: true });
+  await c.request("setBreakpoints", { source: { path: PROG }, breakpoints: [{ line: 2 }] });
+  await c.request("configurationDone", {});
+  st = await c.event("stopped");
+  check("stopOnEntry with a breakpoint on the first statement: the entry stop", st.body.reason === "entry", st.body);
+  await c.request("continue", { threadId: 1 });
+  await c.event("terminated");
+  check("...then Continue does not stop again at the same statement", !c.events.some((e) => e.event === "stopped"), c.events);
+  await c.finish();
 
   console.log("\nadapter.test.js: " + passed + " checks passed");
 })().catch((e) => { console.error("\nFAILED:", e.message); process.exit(1); });
